@@ -45,6 +45,18 @@ void MainApplication::OnLoad() {
     this->LoadLayout(this->emu_layout);
 
     if (!this->rom_path.empty()) {
+        // Canonical spec: start the per-session writeback tracker
+        // BEFORE Frontend::boot_game (see
+        // openspec/specs/player-session-writeback/spec.md).
+        // Baselines for per-game shader/runahead are captured here
+        // before any in-session pause-menu pick can mutate
+        // config(). The wallclock gap between start() and the first
+        // post-boot tick (core load + boot) is discarded by the
+        // tracker's >1s suspend clamp, so boot time never counts as
+        // play. On boot failure we Close() with the tracker
+        // started-but-never-finalized — no Quit cell is reachable,
+        // so nothing is persisted.
+        SessionTracker::instance().start(this->rom_path);
         if (!this->emu_element->BootGame(this->rom_path,
                                          this->back_nro,
                                          this->system_folder)) {
@@ -53,11 +65,6 @@ void MainApplication::OnLoad() {
             this->Close();
             return;
         }
-        // Bind the per-session writeback tracker to this rom and
-        // capture per-game baselines before any pause-menu pick can
-        // mutate the general config. finalize() fires from the Quit
-        // cell in pause_menu.cpp before envSetNextLoad.
-        SessionTracker::instance().start(this->emu_element->OriginalRomPath());
         this->pause = std::make_unique<PauseMenu>(
             this->emu_element->OriginalRomPath(),
             this->emu_element->SystemFolder(),
@@ -65,7 +72,6 @@ void MainApplication::OnLoad() {
         this->pause->SetOnClose([this]() {
             this->paused = false;
             this->emu_element->SetPaused(false);
-            SessionTracker::instance().set_paused(false);
             this->layout_dirty = true;
         });
         this->pause->SetOnQuit([this]() {
@@ -129,7 +135,6 @@ void MainApplication::OnLoad() {
             if (!this->pause->OnBack()) {
                 this->paused = false;
                 this->emu_element->SetPaused(false);
-                SessionTracker::instance().set_paused(false);
             }
             this->layout_dirty = true;
             return;
@@ -144,7 +149,6 @@ void MainApplication::OnLoad() {
 void MainApplication::TogglePause() {
     this->paused = !this->paused;
     this->emu_element->SetPaused(this->paused);
-    SessionTracker::instance().set_paused(this->paused);
     if (this->paused) {
         this->pause->SetMode(PauseMode::Pause);
     }

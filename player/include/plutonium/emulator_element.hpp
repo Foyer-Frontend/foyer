@@ -6,6 +6,7 @@
 
 #include "libretro/aspect.hpp"
 #include "libretro/cheevos.hpp"
+#include "plutonium/session_tracker.hpp"
 
 #include <SDL2/SDL.h>
 #include <switch.h>
@@ -45,7 +46,10 @@ public:
     // Pause toggle — gates run_frame in OnInput. Drawing keeps
     // happening, so the last frame stays on-screen behind the
     // pause menu.
-    void SetPaused(bool p) { m_paused = p; }
+    void SetPaused(bool p) {
+        m_paused = p;
+        foyer::player::plut::SessionTracker::instance().set_paused(p);
+    }
     bool IsPaused() const  { return m_paused; }
 
     // Aspect mode hook for the picker modals (Phase P4).
