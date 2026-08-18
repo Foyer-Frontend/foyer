@@ -315,8 +315,8 @@ separate release line:
   error.
 - **Wizard: SteamGridDB API key validation** — ping the API with
   the supplied key before persisting.
-- **Wizard: Bezel / shader pack install progress + failure UI** —
-  surface download progress, retry on failure, no silent hangs.
+- **Wizard: Bezel / shader pack install progress + failure UI** ✅ —
+  surface download progress, retry on failure, no silent hangs. (F-MSXVSIE4-0006-5Z2J — bezel/shader rows show in-place ProgressSpinner + hint while downloading, Install failed — Tap to retry without restart, retry success flips to Tap to re-install; Wizard bezel/shader steps show spinner/hint + Retry button, installs route via install_queue so DownloadQueueActivity remains observable after wizard pop.)
 - **Wizard: Core selection state validation** — catch core picks
   the device can't actually run; explain why before saving.
 - **Player → browser per-game writeback on clean exit**

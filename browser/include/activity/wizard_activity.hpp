@@ -21,6 +21,7 @@ namespace foyer::browser {
 class WizardActivity : public brls::Activity {
 public:
     WizardActivity();
+    ~WizardActivity() override;
 
     brls::View* createContentView() override;
 
@@ -45,7 +46,27 @@ private:
     std::string                 m_ss_pass;
     std::string                 m_sgdb_key;
 
+    // Wizard bezel/shader progress + retry state
+    brls::Label*                m_bezel_status  = nullptr;
+    brls::ProgressSpinner*      m_bezel_spinner = nullptr;
+    brls::Label*                m_shader_status = nullptr;
+    brls::ProgressSpinner*      m_shader_spinner = nullptr;
+    brls::Button*               m_bezel_retry   = nullptr;
+    brls::Button*               m_shader_retry  = nullptr;
+    brls::RepeatingTask*        m_wizard_poll   = nullptr;
+    // m_bezel_failed / m_shader_failed were previously per-activity
+    // members accessed from queue worker threads (UAF after
+    // finish() pops the wizard). State now lives in file-scope
+    // atomics g_wizard_bezel_failed / g_wizard_shader_failed so
+    // jobs outliving the activity remain safe. Members are kept as
+    // deprecated aliases to avoid churn in serialization tests.
+    bool                        m_bezel_failed  = false;
+    bool                        m_shader_failed = false;
+
     void renderStep();
+    void pollWizardWorkers();
+    void retryBezels();
+    void retryShaders();
     void onNext();
     void onBack();
     void finish();

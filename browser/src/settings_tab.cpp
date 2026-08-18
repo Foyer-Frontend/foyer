@@ -14,6 +14,7 @@
 #include "library/system_db.hpp"
 #include "library/worker.hpp"
 #include "install_queue.hpp"
+#include "tab/install_row_state.hpp"
 #include "manifest_cache.hpp"
 #include "platform/log.hpp"
 #include "scrapers/accounts.hpp"
@@ -28,6 +29,7 @@
 #include <borealis/views/cells/cell_selector.hpp>
 #include <borealis/views/dialog.hpp>
 #include <borealis/views/header.hpp>
+#include <borealis/views/progress_spinner.hpp>
 #include <borealis/views/scrolling_frame.hpp>
 
 #include <array>
@@ -58,6 +60,35 @@ std::unordered_set<const void*>  g_alive_tabs;
 bool tab_is_alive(const void* p) {
     std::unique_lock lk{g_alive_mu};
     return g_alive_tabs.count(p) > 0;
+}
+
+// Per-row failure state — install_bezels/install_shaders return
+// totals.failed > 0 but the queue never surfaces it. The UI keeps
+// a tag set so the 2 s refresher can render "Install failed — Tap
+// to retry" without restarting foyer. Worker thread writes under
+// lock; UI thread reads under the same lock.
+std::mutex                               g_bezel_failed_mu;
+std::unordered_set<std::string>          g_bezel_failed;
+std::mutex                               g_shader_failed_mu;
+std::unordered_set<std::string>          g_shader_failed;
+
+void bezel_mark_failed(const std::string& tag, bool failed) {
+    std::unique_lock lk{g_bezel_failed_mu};
+    if (failed) g_bezel_failed.insert(tag);
+    else        g_bezel_failed.erase(tag);
+}
+void shader_mark_failed(const std::string& tag, bool failed) {
+    std::unique_lock lk{g_shader_failed_mu};
+    if (failed) g_shader_failed.insert(tag);
+    else        g_shader_failed.erase(tag);
+}
+bool bezel_is_failed(const std::string& tag) {
+    std::unique_lock lk{g_bezel_failed_mu};
+    return g_bezel_failed.count(tag) > 0;
+}
+bool shader_is_failed(const std::string& tag) {
+    std::unique_lock lk{g_shader_failed_mu};
+    return g_shader_failed.count(tag) > 0;
 }
 }  // namespace
 
@@ -861,12 +892,13 @@ void FoyerBezelsTab::populate_content() {
     } else {
         auto kick = [](::foyer::library::BezelManifest filt,
                        const std::string& tag) {
+            bezel_mark_failed(tag, false);
             ::foyer::browser::install_queue::enqueue(
                 tag,
-                [filt = std::move(filt)]
+                [filt = std::move(filt), tag]
                 (::foyer::library::Worker& w) {
                     w.set_status("Starting bezel install…");
-                    ::foyer::library::install_bezels(filt,
+                    auto totals = ::foyer::library::install_bezels(filt,
                         [&w](const ::foyer::library::BezelInstallProgress& p) {
                             char buf[200];
                             if (!p.phase.empty()) {
@@ -883,18 +915,58 @@ void FoyerBezelsTab::populate_content() {
                             w.set_status(buf);
                         },
                         {}, false, [&w]{ return w.cancelled(); });
+                    if (totals.failed > 0) {
+                        bezel_mark_failed(tag, true);
+                        w.set_status("Failed " + tag);
+                    } else {
+                        bezel_mark_failed(tag, false);
+                        w.set_status("Installed " + tag);
+                    }
                 });
         };
 
-        auto* install_all = new brls::DetailCell();
-        install_all->title->setText("Install all");
-        install_all->detail->setText(
-            std::to_string(mf.packs.size()) + " packs");
-        install_all->registerClickAction([&mf, kick](brls::View*) {
-            kick(mf, "all bezels");
-            return true;
-        });
-        host->addView(install_all);
+        // Helper to make a row with DetailCell + inline ProgressSpinner
+        auto make_bezel_row = [this](const std::string& title,
+                                     const std::string& tag,
+                                     std::function<std::string()> idle_label,
+                                     std::function<void()> on_click) {
+            auto* row = new brls::Box();
+            row->setAxis(brls::Axis::ROW);
+            row->setAlignItems(brls::AlignItems::CENTER);
+            auto* cell = new brls::DetailCell();
+            cell->title->setText(title);
+            cell->setGrow(1.0f);
+            auto* spinner = new brls::ProgressSpinner();
+            spinner->setWidth(36.0f);
+            spinner->setHeight(36.0f);
+            spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+            spinner->setVisibility(brls::Visibility::INVISIBLE);
+            cell->detail->setText(idle_label());
+            // Refresher drives spinner + hint off install_queue snapshot
+            add_refresher([cell, spinner, tag, idle_label]() {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                bool failed = bezel_is_failed(tag);
+                auto d = ::foyer::browser::row_state::compute(tag, snap, failed, idle_label());
+                spinner->setVisibility(d.spinner_visible ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+                cell->detail->setText(d.detail);
+            });
+            cell->registerClickAction([on_click, tag](brls::View*) {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                if (snap.active_tag == tag) return true; // dedup while genuinely in-flight
+                if (bezel_is_failed(tag)) bezel_mark_failed(tag, false);
+                on_click();
+                return true;
+            });
+            row->addView(cell);
+            row->addView(spinner);
+            return row;
+        };
+
+        // Copy manifest for click handler so we don't capture a dead stack ref
+        ::foyer::library::BezelManifest mf_copy = mf;
+        host->addView(make_bezel_row("Install all", "all bezels",
+            [cnt = mf.packs.size()]() { return std::to_string(cnt) + " packs"; },
+            [mf_copy, kick]() { kick(mf_copy, "all bezels"); }));
 
         // Group manifest entries by upstream source slug — much
         // friendlier with the multi-source catalogue (Common
@@ -934,29 +1006,46 @@ void FoyerBezelsTab::populate_content() {
         }
 
         auto emit_pack_cell = [&](const ::foyer::library::BezelManifestEntry& entry) {
-            auto* cell = new brls::DetailCell();
-            cell->title->setText(entry.name);
-            auto bezel_label = [](const ::foyer::library::BezelManifestEntry& e) {
-                const auto have =
-                    ::foyer::library::installed_bezel_version(e.name);
+            std::string tag = entry.name;
+            auto bezel_idle = [entry]() -> std::string {
+                const auto have = ::foyer::library::installed_bezel_version(entry.name);
                 return std::string(
                     have.empty()       ? "Tap to install" :
-                    have == e.version  ? "Tap to re-install"
-                                       : "Tap to update");
+                    have == entry.version ? "Tap to re-install" : "Tap to update");
             };
-            cell->detail->setText(bezel_label(entry));
-            add_refresher([cell, entry, bezel_label]() {
-                cell->detail->setText(bezel_label(entry));
+            auto* row = new brls::Box();
+            row->setAxis(brls::Axis::ROW);
+            row->setAlignItems(brls::AlignItems::CENTER);
+            auto* cell = new brls::DetailCell();
+            cell->title->setText(entry.name);
+            cell->setGrow(1.0f);
+            auto* spinner = new brls::ProgressSpinner();
+            spinner->setWidth(36.0f);
+            spinner->setHeight(36.0f);
+            spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+            spinner->setVisibility(brls::Visibility::INVISIBLE);
+            cell->detail->setText(bezel_idle());
+            add_refresher([cell, spinner, tag, bezel_idle]() {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                bool failed = bezel_is_failed(tag);
+                auto d = ::foyer::browser::row_state::compute(tag, snap, failed, bezel_idle());
+                spinner->setVisibility(d.spinner_visible ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+                cell->detail->setText(d.detail);
             });
-            cell->registerClickAction([entry, &mf, kick](brls::View*) {
+            cell->registerClickAction([entry, tag, ver = mf.version, up = mf.upstream, kick](brls::View*) {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                if (snap.active_tag == tag) return true;
+                if (bezel_is_failed(tag)) bezel_mark_failed(tag, false);
                 ::foyer::library::BezelManifest filt{};
-                filt.version  = mf.version;
-                filt.upstream = mf.upstream;
+                filt.version  = ver;
+                filt.upstream = up;
                 filt.packs.push_back(entry);
-                kick(filt, entry.name);
+                kick(filt, tag);
                 return true;
             });
-            host->addView(cell);
+            row->addView(cell);
+            row->addView(spinner);
+            host->addView(row);
         };
 
         for (std::size_t b = 0; b < order.size(); b++) {
@@ -1005,12 +1094,13 @@ void FoyerShadersTab::populate_content() {
     } else {
         auto kick = [](::foyer::library::ShaderManifest filt,
                        const std::string& tag) {
+            shader_mark_failed(tag, false);
             ::foyer::browser::install_queue::enqueue(
                 tag,
-                [filt = std::move(filt)]
+                [filt = std::move(filt), tag]
                 (::foyer::library::Worker& w) {
                     w.set_status("Starting shader install…");
-                    ::foyer::library::install_shaders(filt,
+                    auto totals = ::foyer::library::install_shaders(filt,
                         [&w](const ::foyer::library::ShaderInstallProgress& p) {
                             char buf[200];
                             if (!p.phase.empty()) {
@@ -1027,43 +1117,97 @@ void FoyerShadersTab::populate_content() {
                             w.set_status(buf);
                         },
                         false, [&w]{ return w.cancelled(); });
+                    if (totals.failed > 0) {
+                        shader_mark_failed(tag, true);
+                        w.set_status("Failed " + tag);
+                    } else {
+                        shader_mark_failed(tag, false);
+                        w.set_status("Installed " + tag);
+                    }
                 });
         };
 
-        auto* install_all = new brls::DetailCell();
-        install_all->title->setText("Install all");
-        install_all->detail->setText(
-            std::to_string(mf.presets.size()) + " presets");
-        install_all->registerClickAction([&mf, kick](brls::View*) {
-            kick(mf, "all shaders");
-            return true;
-        });
-        host->addView(install_all);
+        auto make_shader_row = [this](const std::string& title,
+                                      const std::string& tag,
+                                      std::function<std::string()> idle_label,
+                                      std::function<void()> on_click) {
+            auto* row = new brls::Box();
+            row->setAxis(brls::Axis::ROW);
+            row->setAlignItems(brls::AlignItems::CENTER);
+            auto* cell = new brls::DetailCell();
+            cell->title->setText(title);
+            cell->setGrow(1.0f);
+            auto* spinner = new brls::ProgressSpinner();
+            spinner->setWidth(36.0f);
+            spinner->setHeight(36.0f);
+            spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+            spinner->setVisibility(brls::Visibility::INVISIBLE);
+            cell->detail->setText(idle_label());
+            add_refresher([cell, spinner, tag, idle_label]() {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                bool failed = shader_is_failed(tag);
+                auto d = ::foyer::browser::row_state::compute(tag, snap, failed, idle_label());
+                spinner->setVisibility(d.spinner_visible ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+                cell->detail->setText(d.detail);
+            });
+            cell->registerClickAction([on_click, tag](brls::View*) {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                if (snap.active_tag == tag) return true;
+                if (shader_is_failed(tag)) shader_mark_failed(tag, false);
+                on_click();
+                return true;
+            });
+            row->addView(cell);
+            row->addView(spinner);
+            return row;
+        };
+
+        ::foyer::library::ShaderManifest sh_copy = mf;
+        host->addView(make_shader_row("Install all", "all shaders",
+            [cnt = mf.presets.size()]() { return std::to_string(cnt) + " presets"; },
+            [sh_copy, kick]() { kick(sh_copy, "all shaders"); }));
 
         for (std::size_t i = 0; i < mf.presets.size(); i++) {
             const auto& entry = mf.presets[i];
+            std::string tag = entry.name;
+            auto idle = [entry]() -> std::string {
+                const auto have = ::foyer::library::installed_shader_version(entry.name);
+                return std::string(
+                    have.empty()        ? "Tap to install" :
+                    have == entry.version ? "Tap to re-install" : "Tap to update");
+            };
+            auto* row = new brls::Box();
+            row->setAxis(brls::Axis::ROW);
+            row->setAlignItems(brls::AlignItems::CENTER);
             auto* cell = new brls::DetailCell();
             cell->title->setText(entry.name);
-            auto shader_label = [](const ::foyer::library::ShaderManifestEntry& e) {
-                const auto have =
-                    ::foyer::library::installed_shader_version(e.name);
-                return std::string(
-                    have.empty()       ? "Tap to install" :
-                    have == e.version  ? "Tap to re-install"
-                                       : "Tap to update");
-            };
-            cell->detail->setText(shader_label(entry));
-            add_refresher([cell, entry, shader_label]() {
-                cell->detail->setText(shader_label(entry));
+            cell->setGrow(1.0f);
+            auto* spinner = new brls::ProgressSpinner();
+            spinner->setWidth(36.0f);
+            spinner->setHeight(36.0f);
+            spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+            spinner->setVisibility(brls::Visibility::INVISIBLE);
+            cell->detail->setText(idle());
+            add_refresher([cell, spinner, tag, idle]() {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                bool failed = shader_is_failed(tag);
+                auto d = ::foyer::browser::row_state::compute(tag, snap, failed, idle());
+                spinner->setVisibility(d.spinner_visible ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+                cell->detail->setText(d.detail);
             });
-            cell->registerClickAction([entry, &mf, kick](brls::View*) {
+            cell->registerClickAction([entry, tag, ver = mf.version, kick](brls::View*) {
+                auto snap = ::foyer::browser::install_queue::snapshot();
+                if (snap.active_tag == tag) return true;
+                if (shader_is_failed(tag)) shader_mark_failed(tag, false);
                 ::foyer::library::ShaderManifest filt{};
-                filt.version = mf.version;
+                filt.version = ver;
                 filt.presets.push_back(entry);
-                kick(filt, entry.name);
+                kick(filt, tag);
                 return true;
             });
-            host->addView(cell);
+            row->addView(cell);
+            row->addView(spinner);
+            host->addView(row);
         }
     }
 }

@@ -7,6 +7,7 @@
 #include "library/core_install_job.hpp"
 #include "library/shader_installer.hpp"
 #include "library/worker.hpp"
+#include "install_queue.hpp"
 #include "scrapers/accounts.hpp"
 
 #include <borealis.hpp>
@@ -15,6 +16,7 @@
 #include <borealis/views/cells/cell_bool.hpp>
 #include <borealis/views/cells/cell_input.hpp>
 #include <borealis/views/label.hpp>
+#include <borealis/views/progress_spinner.hpp>
 #include <borealis/views/scrolling_frame.hpp>
 
 #include "widgets/masked_input_cell.hpp"
@@ -39,9 +41,24 @@ std::unique_ptr<::foyer::library::CoreInstallJob> g_core_install_job;
 std::unique_ptr<::foyer::library::Worker>         g_bezel_worker;
 std::unique_ptr<::foyer::library::Worker>         g_shader_worker;
 
+// Wizard bezel/shader install outcome, shared between the queue
+// worker thread (writer — job bodies below) and the wizard's main-
+// thread poll. File-scope on purpose: queued jobs outlive the
+// WizardActivity (finish() pops it right after enqueue), so they
+// must never capture `this`. Mirrors the detached-worker pattern
+// the old g_*_worker globals used.
+std::atomic<bool>                                g_wizard_bezel_failed{false};
+std::atomic<bool>                                g_wizard_shader_failed{false};
+
 }  // namespace
 
+WizardActivity::~WizardActivity() {
+    if (m_wizard_poll) { m_wizard_poll->stop(); delete m_wizard_poll; m_wizard_poll = nullptr; }
+}
+
 WizardActivity::WizardActivity() {
+    g_wizard_bezel_failed.store(false, std::memory_order_release);
+    g_wizard_shader_failed.store(false, std::memory_order_release);
     m_titles = {
         "Welcome",
         "Initial cores",
@@ -54,6 +71,16 @@ WizardActivity::WizardActivity() {
 
     const auto& mf = manifest_cache::cores();
     m_core_selected.assign(mf.cores.size(), false);
+
+    // Poll wizard workers so spinner/hint/retry update live
+    class WPoll : public brls::RepeatingTask {
+    public:
+        explicit WPoll(WizardActivity* h) : brls::RepeatingTask(500), host(h) {}
+        void run() override { if (host) host->pollWizardWorkers(); }
+        WizardActivity* host;
+    };
+    m_wizard_poll = new WPoll(this);
+    m_wizard_poll->start();
 }
 
 brls::View* WizardActivity::createContentView() {
@@ -176,7 +203,13 @@ brls::View* WizardActivity::buildBezelsStep() {
         m_bezel_selected.assign(mf.packs.size(), false);
     }
 
+    auto* outer = new brls::Box();
+    outer->setAxis(brls::Axis::COLUMN);
+    outer->setAlignItems(brls::AlignItems::STRETCH);
+    outer->setGrow(1.0f);
+
     auto* scroll = new brls::ScrollingFrame();
+    scroll->setGrow(1.0f);
     auto* list   = new brls::Box();
     list->setAxis(brls::Axis::COLUMN);
     list->setMargins(16.0f, 24.0f, 16.0f, 32.0f);
@@ -201,7 +234,33 @@ brls::View* WizardActivity::buildBezelsStep() {
         list->addView(cell);
     }
     scroll->setContentView(list);
-    return scroll;
+    outer->addView(scroll);
+
+    // Progress + retry row (hidden until install kicked)
+    {
+        auto* row = new brls::Box();
+        row->setAxis(brls::Axis::ROW);
+        row->setAlignItems(brls::AlignItems::CENTER);
+        row->setMargins(12.0f, 16.0f, 12.0f, 16.0f);
+        m_bezel_spinner = new brls::ProgressSpinner();
+        m_bezel_spinner->setWidth(36.0f);
+        m_bezel_spinner->setHeight(36.0f);
+        m_bezel_spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+        m_bezel_spinner->setVisibility(brls::Visibility::INVISIBLE);
+        row->addView(m_bezel_spinner);
+        m_bezel_status = new brls::Label();
+        m_bezel_status->setFontSize(18.0f);
+        m_bezel_status->setText("");
+        m_bezel_status->setMargins(12.0f, 0.0f, 0.0f, 0.0f);
+        row->addView(m_bezel_status);
+        m_bezel_retry = new brls::Button();
+        m_bezel_retry->setText("Retry");
+        m_bezel_retry->setVisibility(brls::Visibility::GONE);
+        m_bezel_retry->registerClickAction([this](brls::View*) { retryBezels(); return true; });
+        row->addView(m_bezel_retry);
+        outer->addView(row);
+    }
+    return outer;
 }
 
 brls::View* WizardActivity::buildShadersStep() {
@@ -217,7 +276,13 @@ brls::View* WizardActivity::buildShadersStep() {
         m_shader_selected.assign(mf.presets.size(), false);
     }
 
+    auto* outer = new brls::Box();
+    outer->setAxis(brls::Axis::COLUMN);
+    outer->setAlignItems(brls::AlignItems::STRETCH);
+    outer->setGrow(1.0f);
+
     auto* scroll = new brls::ScrollingFrame();
+    scroll->setGrow(1.0f);
     auto* list   = new brls::Box();
     list->setAxis(brls::Axis::COLUMN);
     list->setMargins(16.0f, 24.0f, 16.0f, 32.0f);
@@ -242,7 +307,32 @@ brls::View* WizardActivity::buildShadersStep() {
         list->addView(cell);
     }
     scroll->setContentView(list);
-    return scroll;
+    outer->addView(scroll);
+
+    {
+        auto* row = new brls::Box();
+        row->setAxis(brls::Axis::ROW);
+        row->setAlignItems(brls::AlignItems::CENTER);
+        row->setMargins(12.0f, 16.0f, 12.0f, 16.0f);
+        m_shader_spinner = new brls::ProgressSpinner();
+        m_shader_spinner->setWidth(36.0f);
+        m_shader_spinner->setHeight(36.0f);
+        m_shader_spinner->setMargins(0.0f, 12.0f, 0.0f, 0.0f);
+        m_shader_spinner->setVisibility(brls::Visibility::INVISIBLE);
+        row->addView(m_shader_spinner);
+        m_shader_status = new brls::Label();
+        m_shader_status->setFontSize(18.0f);
+        m_shader_status->setText("");
+        m_shader_status->setMargins(12.0f, 0.0f, 0.0f, 0.0f);
+        row->addView(m_shader_status);
+        m_shader_retry = new brls::Button();
+        m_shader_retry->setText("Retry");
+        m_shader_retry->setVisibility(brls::Visibility::GONE);
+        m_shader_retry->registerClickAction([this](brls::View*) { retryShaders(); return true; });
+        row->addView(m_shader_retry);
+        outer->addView(row);
+    }
+    return outer;
 }
 
 brls::View* WizardActivity::buildScreenScraperStep() {
@@ -309,10 +399,118 @@ brls::View* WizardActivity::buildDoneStep() {
     return buildPlaceholderStep(body);
 }
 
+void WizardActivity::pollWizardWorkers() {
+    // Prefer install_queue snapshot for wizard-queued jobs so the
+    // overlay and wizard stay consistent. Fall back to local worker
+    // (legacy detached g_*_worker path, still reachable in tests).
+    auto qs = install_queue::snapshot();
+    {
+        std::string snap;
+        bool active = false;
+        if (qs.active_tag == "all bezels") { snap = qs.last_status; active = true; }
+        else if (g_bezel_worker) { snap = g_bezel_worker->status_snapshot(); active = g_bezel_worker->active() && !g_bezel_worker->done(); }
+        const bool failed = g_wizard_bezel_failed.load(std::memory_order_acquire);
+        const bool succeeded = !failed && !active && qs.last_status == "Installed bezels";
+        if (m_bezel_spinner) m_bezel_spinner->setVisibility(active ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+        if (m_bezel_status) {
+            if (!snap.empty() && active) m_bezel_status->setText(snap);
+            else if (failed) m_bezel_status->setText("Download failed — Retry");
+            else if (succeeded) m_bezel_status->setText("Installed");
+        }
+        if (m_bezel_retry) m_bezel_retry->setVisibility(failed ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    }
+    {
+        std::string snap;
+        bool active = false;
+        if (qs.active_tag == "all shaders") { snap = qs.last_status; active = true; }
+        else if (g_shader_worker) { snap = g_shader_worker->status_snapshot(); active = g_shader_worker->active() && !g_shader_worker->done(); }
+        const bool failed = g_wizard_shader_failed.load(std::memory_order_acquire);
+        const bool succeeded = !failed && !active && qs.last_status == "Installed shaders";
+        if (m_shader_spinner) m_shader_spinner->setVisibility(active ? brls::Visibility::VISIBLE : brls::Visibility::INVISIBLE);
+        if (m_shader_status) {
+            if (!snap.empty() && active) m_shader_status->setText(snap);
+            else if (failed) m_shader_status->setText("Download failed — Retry");
+            else if (succeeded) m_shader_status->setText("Installed");
+        }
+        if (m_shader_retry) m_shader_retry->setVisibility(failed ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    }
+}
+
+void WizardActivity::retryBezels() {
+    g_wizard_bezel_failed.store(false);
+    if (m_bezel_status) m_bezel_status->setText("Retrying…");
+    if (m_bezel_retry) m_bezel_retry->setVisibility(brls::Visibility::GONE);
+    const auto& bm = manifest_cache::bezels();
+    ::foyer::library::BezelManifest filt{};
+    filt.version = bm.version;
+    filt.upstream = bm.upstream;
+    for (std::size_t i = 0; i < bm.packs.size() && i < m_bezel_selected.size(); i++) {
+        if (m_bezel_selected[i]) filt.packs.push_back(bm.packs[i]);
+    }
+    if (filt.packs.empty()) {
+        // Nothing to retry — restore failure affordance so UI isn't stuck on Retrying…
+        g_wizard_bezel_failed.store(true, std::memory_order_release);
+        if (m_bezel_status) m_bezel_status->setText("Download failed — Retry");
+        if (m_bezel_retry) m_bezel_retry->setVisibility(brls::Visibility::VISIBLE);
+        return;
+    }
+    auto copy = filt;
+    install_queue::enqueue("all bezels", [copy](::foyer::library::Worker& w) {
+        w.set_status("Installing bezels…");
+        auto totals = ::foyer::library::install_bezels(copy,
+            [&w](const ::foyer::library::BezelInstallProgress& p) {
+                char buf[200];
+                if (!p.phase.empty()) std::snprintf(buf, sizeof(buf), "[%d/%d] %s — %s %d/%d", p.index, p.total, p.name.c_str(), p.phase.c_str(), p.phase_index, p.phase_total);
+                else std::snprintf(buf, sizeof(buf), "[%d/%d] %s", p.index, p.total, p.name.c_str());
+                w.set_status(buf);
+            }, {}, false, [&w]{ return w.cancelled(); });
+        const bool failed = totals.failed > 0;
+        g_wizard_bezel_failed.store(failed, std::memory_order_release);
+        w.set_status(failed ? "Failed bezels" : "Installed bezels");
+    });
+    foyer::log::write("[wizard] retry bezels %zu packs\n", filt.packs.size());
+}
+
+void WizardActivity::retryShaders() {
+    g_wizard_shader_failed.store(false);
+    if (m_shader_status) m_shader_status->setText("Retrying…");
+    if (m_shader_retry) m_shader_retry->setVisibility(brls::Visibility::GONE);
+    const auto& sm = manifest_cache::shaders();
+    ::foyer::library::ShaderManifest filt{};
+    filt.version = sm.version;
+    for (std::size_t i = 0; i < sm.presets.size() && i < m_shader_selected.size(); i++) {
+        if (m_shader_selected[i]) filt.presets.push_back(sm.presets[i]);
+    }
+    if (filt.presets.empty()) {
+        g_wizard_shader_failed.store(true, std::memory_order_release);
+        if (m_shader_status) m_shader_status->setText("Download failed — Retry");
+        if (m_shader_retry) m_shader_retry->setVisibility(brls::Visibility::VISIBLE);
+        return;
+    }
+    auto copy = filt;
+    install_queue::enqueue("all shaders", [copy](::foyer::library::Worker& w) {
+        w.set_status("Installing shaders…");
+        auto totals = ::foyer::library::install_shaders(copy,
+            [&w](const ::foyer::library::ShaderInstallProgress& p) {
+                char buf[200];
+                if (!p.phase.empty()) std::snprintf(buf, sizeof(buf), "[%d/%d] %s — %s %d/%d", p.index, p.total, p.name.c_str(), p.phase.c_str(), p.phase_index, p.phase_total);
+                else std::snprintf(buf, sizeof(buf), "[%d/%d] %s", p.index, p.total, p.name.c_str());
+                w.set_status(buf);
+            }, false, [&w]{ return w.cancelled(); });
+        const bool failed = totals.failed > 0;
+        g_wizard_shader_failed.store(failed, std::memory_order_release);
+        w.set_status(failed ? "Failed shaders" : "Installed shaders");
+    });
+    foyer::log::write("[wizard] retry shaders %zu presets\n", filt.presets.size());
+}
+
 void WizardActivity::renderStep() {
     if (!m_step_host || !m_step_title) return;
 
     m_step_host->clearViews();
+    // Reset wizard step-local spinners/labels so renderStep rebuilds them
+    m_bezel_status = nullptr; m_bezel_spinner = nullptr; m_bezel_retry = nullptr;
+    m_shader_status = nullptr; m_shader_spinner = nullptr; m_shader_retry = nullptr;
 
     // Lazy-load credential drafts the first time the user reaches
     // the relevant step. Pulling from the on-disk accounts.jsonc
@@ -397,9 +595,11 @@ void WizardActivity::finish() {
         }
     }
 
-    // Bezel install — same pattern, filtered manifest fed to a
-    // detached Worker so the user lands on Home immediately while
-    // the zips download.
+    // Bezel install — same pattern, filtered manifest fed to the
+    // shared install_queue so the user lands on Home immediately
+    // while the zips download. File-scope atomics are used for
+    // failure state because the queued job outlives the wizard
+    // activity (finish() pops it right after enqueue).
     {
         const auto& bm = manifest_cache::bezels();
         ::foyer::library::BezelManifest bezel_filt{};
@@ -413,26 +613,28 @@ void WizardActivity::finish() {
             }
         }
         if (!bezel_filt.packs.empty()) {
-            g_bezel_worker = std::make_unique<::foyer::library::Worker>();
-            const auto manifest_copy = bezel_filt;
-            if (g_bezel_worker->start([manifest_copy](::foyer::library::Worker& w) {
-                    w.set_status("Installing bezels…");
-                    ::foyer::library::install_bezels(
-                        manifest_copy, {}, {}, false, {});
-                })) {
-                foyer::log::write(
-                    "[wizard] kicked bezel install for %zu packs\n",
-                    bezel_filt.packs.size());
-            } else {
-                foyer::log::write(
-                    "[wizard] bezel worker failed to start\n");
-                g_bezel_worker.reset();
-            }
+            auto copy = bezel_filt;
+            const std::size_t n = copy.packs.size();
+            g_wizard_bezel_failed.store(false, std::memory_order_release);
+            install_queue::enqueue("all bezels", [copy](::foyer::library::Worker& w) {
+                w.set_status("Installing bezels…");
+                auto totals = ::foyer::library::install_bezels(copy,
+                    [&w](const ::foyer::library::BezelInstallProgress& p) {
+                        char buf[200];
+                        if (!p.phase.empty()) std::snprintf(buf, sizeof(buf), "[%d/%d] %s — %s %d/%d", p.index, p.total, p.name.c_str(), p.phase.c_str(), p.phase_index, p.phase_total);
+                        else std::snprintf(buf, sizeof(buf), "[%d/%d] %s", p.index, p.total, p.name.c_str());
+                        w.set_status(buf);
+                    }, {}, false, [&w]{ return w.cancelled(); });
+                const bool failed = totals.failed > 0;
+                g_wizard_bezel_failed.store(failed, std::memory_order_release);
+                w.set_status(failed ? "Failed bezels" : "Installed bezels");
+            });
+            foyer::log::write("[wizard] queued bezel install for %zu packs\n", n);
         }
     }
 
-    // Shader install — same again. install_shaders signature drops
-    // bezels' only_pack arg (presets are always installed in bulk).
+    // Shader install — same queue route as bezels, with its own
+    // file-scope failed flag for the same outlives-activity reason.
     {
         const auto& sm = manifest_cache::shaders();
         ::foyer::library::ShaderManifest shader_filt{};
@@ -445,21 +647,23 @@ void WizardActivity::finish() {
             }
         }
         if (!shader_filt.presets.empty()) {
-            g_shader_worker = std::make_unique<::foyer::library::Worker>();
-            const auto manifest_copy = shader_filt;
-            if (g_shader_worker->start([manifest_copy](::foyer::library::Worker& w) {
-                    w.set_status("Installing shaders…");
-                    ::foyer::library::install_shaders(
-                        manifest_copy, {}, false, {});
-                })) {
-                foyer::log::write(
-                    "[wizard] kicked shader install for %zu presets\n",
-                    shader_filt.presets.size());
-            } else {
-                foyer::log::write(
-                    "[wizard] shader worker failed to start\n");
-                g_shader_worker.reset();
-            }
+            auto copy = shader_filt;
+            const std::size_t n = copy.presets.size();
+            g_wizard_shader_failed.store(false, std::memory_order_release);
+            install_queue::enqueue("all shaders", [copy](::foyer::library::Worker& w) {
+                w.set_status("Installing shaders…");
+                auto totals = ::foyer::library::install_shaders(copy,
+                    [&w](const ::foyer::library::ShaderInstallProgress& p) {
+                        char buf[200];
+                        if (!p.phase.empty()) std::snprintf(buf, sizeof(buf), "[%d/%d] %s — %s %d/%d", p.index, p.total, p.name.c_str(), p.phase.c_str(), p.phase_index, p.phase_total);
+                        else std::snprintf(buf, sizeof(buf), "[%d/%d] %s", p.index, p.total, p.name.c_str());
+                        w.set_status(buf);
+                    }, false, [&w]{ return w.cancelled(); });
+                const bool failed = totals.failed > 0;
+                g_wizard_shader_failed.store(failed, std::memory_order_release);
+                w.set_status(failed ? "Failed shaders" : "Installed shaders");
+            });
+            foyer::log::write("[wizard] queued shader install for %zu presets\n", n);
         }
     }
 
@@ -474,13 +678,28 @@ void WizardActivity::finish() {
     // moment they hit Finish — actual install progress lives
     // in the per-run log file at /foyer/data/logs/.
     int kicked_cores   = 0;
-    int kicked_bezels  = 0;
+    int kicked_bezels  = (int)0;
     int kicked_shaders = 0;
     if (g_core_install_job) {
         kicked_cores = (int)filtered.cores.size();
     }
-    if (g_bezel_worker)  kicked_bezels  = 1;
-    if (g_shader_worker) kicked_shaders = 1;
+    // Bezels/shaders now route through install_queue, not the
+    // legacy g_*_worker sentinels, so count was-queued via the
+    // filtered manifest size.
+    {
+        const auto& bm = manifest_cache::bezels();
+        int picked = 0;
+        for (std::size_t i = 0; i < bm.packs.size() && i < m_bezel_selected.size(); ++i)
+            if (m_bezel_selected[i]) ++picked;
+        kicked_bezels = picked;
+    }
+    {
+        const auto& sm = manifest_cache::shaders();
+        int picked = 0;
+        for (std::size_t i = 0; i < sm.presets.size() && i < m_shader_selected.size(); ++i)
+            if (m_shader_selected[i]) ++picked;
+        kicked_shaders = picked;
+    }
     if (kicked_cores || kicked_bezels || kicked_shaders) {
         std::string summary = "Installing in background:";
         if (kicked_cores)   summary += " " + std::to_string(kicked_cores) + " cores";

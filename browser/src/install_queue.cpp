@@ -1,5 +1,7 @@
 #include "install_queue.hpp"
 
+#include "tab/install_row_state.hpp"
+
 #include "platform/log.hpp"
 
 #include <borealis.hpp>
@@ -152,14 +154,24 @@ std::size_t enqueue(std::string tag, JobBody body) {
     // g_queue. depth is reported as the existing position so the
     // user sees the same "Queued — N ahead" they would have seen
     // had they been the first to enqueue.
-    if (g_worker && g_active_tag == tag) {
-        notify_unmuted(tag + " is already installing");
-        return g_queue.size() + 1;
+    // DRY via row_state helper — real dedup predicate compiled once
+    // and exercised by host tests so reverting the "done" relaxation
+    // breaks the test suite.
+    if (g_worker) {
+        if (::foyer::browser::row_state::should_block_active(g_active_tag, tag, g_worker->done())) {
+            notify_unmuted(tag + " is already installing");
+            return g_queue.size() + 1;
+        }
     }
-    for (std::size_t i = 0; i < g_queue.size(); ++i) {
-        if (g_queue[i].tag == tag) {
-            notify_unmuted(
-                tag + " is already queued (#" + std::to_string(i + 1) + ")");
+    {
+        std::vector<std::string> pending;
+        pending.reserve(g_queue.size());
+        for (auto& j : g_queue) pending.push_back(j.tag);
+        if (::foyer::browser::row_state::should_block_pending(pending, tag)) {
+            // Find position for message parity
+            std::size_t pos = 0;
+            for (std::size_t i = 0; i < g_queue.size(); ++i) if (g_queue[i].tag == tag) { pos = i + 1; break; }
+            notify_unmuted(tag + " is already queued (#" + std::to_string(pos) + ")");
             return g_queue.size() + (g_worker ? 1 : 0);
         }
     }

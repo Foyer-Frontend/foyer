@@ -82,8 +82,13 @@ System + theme art ships as a separately-downloaded
   the global install queue while the wizard hands off to Home.
 - **Install queue** — one global FIFO. Per-cell "Tap to install" /
   "Tap to re-install" / "Tap to update" labels live-refresh on
-  completion. Y from any Settings tab opens the queue overlay with
-  progress + pending list.
+  completion. Bezel and shader rows show an in-place ProgressSpinner
+  + textual hint ([1/N] name — downloading/extracting) while active,
+  a non-blocking "Install failed — Tap to retry" affordance on failure
+  that re-attempts without restarting foyer, and flip to success on
+  retry. Wizard bezel/shader steps mirror the same spinner/hint + Retry
+  button (browser-only, no new cores). Y from any Settings tab opens the
+  queue overlay with progress + pending list.
 - **Splash** — pixel-art backdrop, theme-aware overlay, manual
   progress bar that fills as the worker advances through each
   manifest fetch ("Fetching cores manifest…" …).
