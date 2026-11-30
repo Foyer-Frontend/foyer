@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,7 @@ struct Cheevos {
     // state without a friend declaration.
     void mark_loaded(int total);
     void mark_failed();
+    void enqueue_http(const void* req, void* cb, void* userdata);
 
     // Persist current total/unlocked to the per-game metadata sidecar so
     // the browser can render "X/Y achievements" without making a network
@@ -98,6 +100,12 @@ private:
     std::string m_sidecar_stem;
 
     NotifyCb m_on_unlock;
+
+    // Async HTTP dispatcher so rcheevos callbacks never block retro_run
+    // or dereference freed stack buffers. Defined privately in cheevos.cpp.
+    struct HttpQueue;
+    std::shared_ptr<HttpQueue> m_http;
+    void drain_http_responses();
 };
 
 } // namespace foyer::libretro

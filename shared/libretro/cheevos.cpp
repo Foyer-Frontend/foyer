@@ -5,8 +5,11 @@
 #include "platform/log.hpp"
 #include "scrapers/accounts.hpp"
 
+#include <condition_variable>
 #include <cstring>
-#include <fstream>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <rc_client.h>
@@ -20,29 +23,109 @@ extern "C" {
 #define RETRO_MEMORY_SYSTEM_RAM 2
 
 namespace foyer::libretro {
+
+struct Cheevos::HttpQueue {
+    struct PendingReq {
+        std::string                 url;
+        std::string                 post_data;
+        rc_client_server_callback_t cb       = nullptr;
+        void*                       userdata = nullptr;
+        uint64_t                    gen      = 0;
+    };
+    struct CompletedResp {
+        foyer::net::Response        resp;
+        rc_client_server_callback_t cb       = nullptr;
+        void*                       userdata = nullptr;
+        uint64_t                    gen      = 0;
+    };
+
+    std::mutex                mu;
+    std::condition_variable   cv;
+    std::deque<PendingReq>    pending;
+    std::deque<CompletedResp> completed;
+    uint64_t                  generation = 1;
+    bool                      stopping   = false;
+    std::thread               worker;
+
+    void start() {
+        std::scoped_lock lk{mu};
+        if (worker.joinable()) return;
+        stopping = false;
+        worker = std::thread([this]() { run(); });
+    }
+
+    void stop() {
+        {
+            std::scoped_lock lk{mu};
+            stopping = true;
+            generation++;
+            pending.clear();
+            completed.clear();
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void enqueue(const rc_api_request_t* req, rc_client_server_callback_t cb,
+                 void* userdata) {
+        PendingReq item;
+        item.url       = req->url ? req->url : "";
+        item.post_data = req->post_data ? req->post_data : "";
+        item.cb        = cb;
+        item.userdata  = userdata;
+        {
+            std::scoped_lock lk{mu};
+            if (stopping) return;
+            item.gen = generation;
+            pending.push_back(std::move(item));
+        }
+        cv.notify_one();
+    }
+
+    void run() {
+        for (;;) {
+            PendingReq item;
+            {
+                std::unique_lock lk{mu};
+                cv.wait(lk, [this]() { return stopping || !pending.empty(); });
+                if (stopping) return;
+                item = std::move(pending.front());
+                pending.pop_front();
+            }
+            foyer::net::Response resp;
+            if (!item.post_data.empty()) {
+                resp = foyer::net::post_form(item.url, item.post_data);
+            } else {
+                resp = foyer::net::get(item.url);
+            }
+            {
+                std::scoped_lock lk{mu};
+                if (stopping || item.gen != generation) continue;
+                completed.push_back(CompletedResp{
+                    std::move(resp), item.cb, item.userdata, item.gen
+                });
+            }
+        }
+    }
+};
+
 namespace {
 
 void log_callback(const char* message, const rc_client_t* /*c*/) {
     foyer::log::write("[ra] %s\n", message);
 }
 
-// rcheevos asks the host to perform an HTTP request. We translate to libcurl
-// via the shared/net helpers and call the supplied callback with the response.
+// rcheevos asks the host to perform an HTTP request. Enqueue it onto our
+// worker thread so retro_run never stalls on network IO, and drain the
+// completed responses on the main thread in Cheevos::do_frame() while the
+// response buffer is alive (fixing both the synchronous freeze and the
+// previous dangling-pointer UAF on block-scoped `resp`).
 void server_call(const rc_api_request_t* req, rc_client_server_callback_t cb,
                  void* userdata, rc_client_t* /*client*/) {
-    rc_api_server_response_t r{};
-    if (req->post_data && *req->post_data) {
-        const auto resp = foyer::net::post_form(req->url, req->post_data);
-        r.body         = resp.body.data();
-        r.body_length  = resp.body.size();
-        r.http_status_code = (int)resp.code;
-    } else {
-        const auto resp = foyer::net::get(req->url);
-        r.body         = resp.body.data();
-        r.body_length  = resp.body.size();
-        r.http_status_code = (int)resp.code;
-    }
-    cb(&r, userdata);
+    if (!req || !cb || !req->url) return;
+    Cheevos::instance().enqueue_http(req, reinterpret_cast<void*>(cb), userdata);
 }
 
 // Memory callback. rcheevos hands us an offset into "the system RAM"; we
@@ -132,6 +215,24 @@ Cheevos& Cheevos::instance() {
     return g;
 }
 
+void Cheevos::enqueue_http(const void* req_void, void* cb_void, void* userdata) {
+    const auto* req = static_cast<const rc_api_request_t*>(req_void);
+    auto cb = reinterpret_cast<rc_client_server_callback_t>(cb_void);
+    if (m_http) {
+        m_http->enqueue(req, cb, userdata);
+    } else {
+        // Fallback: keep `resp` alive across `cb(&r, userdata)` (no UAF).
+        foyer::net::Response resp = (req->post_data && *req->post_data)
+            ? foyer::net::post_form(req->url, req->post_data)
+            : foyer::net::get(req->url);
+        rc_api_server_response_t r{};
+        r.body             = resp.body.data();
+        r.body_length      = resp.body.size();
+        r.http_status_code = (int)resp.code;
+        cb(&r, userdata);
+    }
+}
+
 bool Cheevos::init(NotifyCb on_unlock) {
     m_on_unlock = std::move(on_unlock);
 
@@ -140,6 +241,11 @@ bool Cheevos::init(NotifyCb on_unlock) {
         foyer::log::write("[ra] credentials missing in accounts.jsonc — skipping\n");
         return false;
     }
+
+    if (!m_http) {
+        m_http = std::make_shared<HttpQueue>();
+    }
+    m_http->start();
 
     auto* client = rc_client_create(read_memory, server_call);
     if (!client) {
@@ -173,6 +279,9 @@ bool Cheevos::init(NotifyCb on_unlock) {
 }
 
 void Cheevos::shutdown() {
+    if (m_http) {
+        m_http->stop();
+    }
     if (!m_client) return;
     auto* client = static_cast<rc_client_t*>(m_client);
     rc_client_destroy(client);
@@ -183,28 +292,40 @@ void Cheevos::shutdown() {
 bool Cheevos::identify_game(const std::string& rom_path) {
     if (!m_client) return false;
 
-    // Slurp the rom into memory. rcheevos hashes it internally — for raw
-    // formats it's CRC-style; for archive formats the hash differs.
-    std::ifstream in{rom_path, std::ios::binary};
-    if (!in) return false;
-    in.seekg(0, std::ios::end);
-    const auto sz = (std::size_t)in.tellg();
-    in.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> buf(sz);
-    if (!in.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)sz)) {
-        return false;
-    }
-
+    // Stream-hash directly from the file path (data=nullptr, size=0) instead
+    // of slurping the whole ROM into RAM — disc images (PSX/PSP/DC/Saturn)
+    // can exceed 1 GB and would OOM-crash the Switch.
     auto* client = static_cast<rc_client_t*>(m_client);
     rc_client_begin_identify_and_load_game(
         client, RC_CONSOLE_UNKNOWN,
-        rom_path.c_str(), buf.data(), buf.size(),
+        rom_path.c_str(), nullptr, 0,
         on_load_done, nullptr);
     return true;
 }
 
+void Cheevos::drain_http_responses() {
+    if (!m_http) return;
+    std::deque<HttpQueue::CompletedResp> batch;
+    uint64_t active_gen = 0;
+    {
+        std::scoped_lock lk{m_http->mu};
+        if (m_http->completed.empty()) return;
+        active_gen = m_http->generation;
+        batch.swap(m_http->completed);
+    }
+    for (auto& item : batch) {
+        if (item.gen != active_gen || !item.cb || !m_client) continue;
+        rc_api_server_response_t r{};
+        r.body             = item.resp.body.data();
+        r.body_length      = item.resp.body.size();
+        r.http_status_code = (int)item.resp.code;
+        item.cb(&r, item.userdata);
+    }
+}
+
 void Cheevos::do_frame() {
     if (!m_client) return;
+    drain_http_responses();
     rc_client_do_frame(static_cast<rc_client_t*>(m_client));
 }
 

@@ -13,6 +13,7 @@
 #include <pu/Plutonium>
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -26,7 +27,9 @@ public:
 
     bool BootGame(const std::string& rom_path,
                   const std::string& back_nro,
-                  const std::string& system_folder);
+                  const std::string& system_folder,
+                  int resume_slot = -1,
+                  const std::string& shader_override = {});
 
     void Shutdown();
 
@@ -73,9 +76,25 @@ private:
         std::string                                          title;
         std::string                                          subtitle;   // "<points> pts" or empty
         std::string                                          badge_url;
-        SDL_Texture*                                         badge   = nullptr;  // lazily loaded
-        bool                                                 fetched = false;     // worker has started or finished
+        SDL_Surface*                                         pending_surface = nullptr; // decoded on worker (CPU only)
+        SDL_Texture*                                         badge           = nullptr; // uploaded on main thread
+        bool                                                 fetched         = false;
         std::chrono::steady_clock::time_point                ts;
+    };
+
+    struct ToastState {
+        std::mutex        mu;
+        std::deque<Toast> toasts;
+        bool              shutting_down = false;
+
+        ~ToastState() {
+            for (auto& t : toasts) {
+                if (t.pending_surface) {
+                    SDL_FreeSurface(t.pending_surface);
+                    t.pending_surface = nullptr;
+                }
+            }
+        }
     };
 
     bool        m_game_ok       = false;
@@ -87,8 +106,7 @@ private:
     std::string m_back_nro;
     std::string m_system_folder;
 
-    std::mutex         m_toast_mu;
-    std::deque<Toast>  m_toasts;
+    std::shared_ptr<ToastState> m_toast_state = std::make_shared<ToastState>();
 };
 
 }  // namespace foyer::player::plut

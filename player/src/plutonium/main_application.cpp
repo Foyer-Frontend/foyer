@@ -26,10 +26,14 @@ void EmulatorLayout::Rebuild(EmulatorElement::Ref emu,
 
 void MainApplication::SetBootArgs(std::string rp,
                                   std::string bn,
-                                  std::string sys) {
-    this->rom_path      = std::move(rp);
-    this->back_nro      = std::move(bn);
-    this->system_folder = std::move(sys);
+                                  std::string sys,
+                                  int slot,
+                                  std::string shader) {
+    this->rom_path        = std::move(rp);
+    this->back_nro        = std::move(bn);
+    this->system_folder   = std::move(sys);
+    this->resume_slot     = slot;
+    this->shader_override = std::move(shader);
 }
 
 void MainApplication::OnLoad() {
@@ -59,7 +63,9 @@ void MainApplication::OnLoad() {
         SessionTracker::instance().start(this->rom_path);
         if (!this->emu_element->BootGame(this->rom_path,
                                          this->back_nro,
-                                         this->system_folder)) {
+                                         this->system_folder,
+                                         this->resume_slot,
+                                         this->shader_override)) {
             foyer::log::write(
                 "[player-plutonium] BootGame failed; closing\n");
             this->Close();

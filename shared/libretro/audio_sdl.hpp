@@ -15,6 +15,7 @@ struct AudioSinkSdl {
     static AudioSinkSdl& instance();
 
     bool init(unsigned sample_rate);
+    bool reconfigure(unsigned sample_rate);
     void shutdown();
 
     static void on_frame(const Frontend::AudioFrame& f);

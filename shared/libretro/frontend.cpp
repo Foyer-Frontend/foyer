@@ -128,9 +128,24 @@ bool env_cb(unsigned cmd, void* data) {
             return true;
         }
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
-        case RETRO_ENVIRONMENT_SET_GEOMETRY:
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
             return true;
+        case RETRO_ENVIRONMENT_SET_GEOMETRY: {
+            if (!data) return false;
+            fe.m_av_info.geometry = *static_cast<const retro_game_geometry*>(data);
+            if (fe.m_av_info_sink) fe.m_av_info_sink(fe.m_av_info);
+            return true;
+        }
+        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+            if (!data) return false;
+            fe.m_av_info = *static_cast<const retro_system_av_info*>(data);
+            foyer::log::write("[av] updated: base=%ux%u sample=%g fps=%g\n",
+                fe.m_av_info.geometry.base_width,
+                fe.m_av_info.geometry.base_height,
+                fe.m_av_info.timing.sample_rate,
+                fe.m_av_info.timing.fps);
+            if (fe.m_av_info_sink) fe.m_av_info_sink(fe.m_av_info);
+            return true;
+        }
         case RETRO_ENVIRONMENT_SET_HW_RENDER: {
             // Core wants a GL/Vulkan context. HwContext::request rejects
             // anything other than GLES2/3 (the only thing Switch's
@@ -186,7 +201,7 @@ void input_poll_cb() {
     // called; this is a no-op so the core can call it freely.
 }
 
-std::int16_t input_state_cb(unsigned port, unsigned device, unsigned /*index*/, unsigned id) {
+std::int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
     auto& fe = Frontend::instance();
     if (port != 0) return 0;
     if (device == RETRO_DEVICE_JOYPAD) {
@@ -194,8 +209,11 @@ std::int16_t input_state_cb(unsigned port, unsigned device, unsigned /*index*/, 
             return (fe.m_input.buttons >> id) & 1u;
         }
     } else if (device == RETRO_DEVICE_ANALOG) {
-        const unsigned axis_idx = id;     // 0..3
-        if (axis_idx < 4) return fe.m_input.axes[axis_idx];
+        // libretro spec: index 0 = LEFT stick, index 1 = RIGHT stick;
+        // id 0 = X axis, id 1 = Y axis.
+        if (index < 2 && id < 2) {
+            return fe.m_input.axes[index * 2 + id];
+        }
     }
     return 0;
 }
@@ -359,7 +377,7 @@ bool Frontend::load_game(const std::string& rom_path) {
 
 void Frontend::flush_sram() {
     if (!m_rom_path.empty()) {
-        save_sram_for(m_rom_path);
+        save_sram_for(m_rom_path, true);
     }
 }
 
@@ -368,7 +386,7 @@ void Frontend::unload_game() {
     // Capture SRAM before retro_unload_game tears down the memory
     // map. After unload retro_get_memory_data returns nullptr.
     if (!m_rom_path.empty()) {
-        save_sram_for(m_rom_path);
+        save_sram_for(m_rom_path, true);
     }
     if (HwContext::instance().active()) {
         HwContext::instance().shutdown();
@@ -377,22 +395,45 @@ void Frontend::unload_game() {
     m_rom_buffer.clear();
     m_rom_buffer.shrink_to_fit();
     m_rom_path.clear();
+    m_has_sram_hash = false;
+    m_last_sram_hash = 0;
     m_game_loaded = false;
 }
 
 namespace {
 
-// /foyer/saves/<rom_basename>.srm. One file per ROM, shared across
-// every core that runs that ROM (libretro guarantees the SRAM layout
-// is core-stable for a given system). Created lazily on first save.
-std::string sram_path_for(const std::string& rom_path) {
+std::uint64_t fnv1a_64(const void* data, std::size_t len) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string rom_stem_of(const std::string& rom_path) {
     auto slash = rom_path.find_last_of('/');
     auto start = (slash == std::string::npos) ? 0 : slash + 1;
     auto dot   = rom_path.find_last_of('.');
     auto end   = (dot != std::string::npos && dot > start) ? dot
                                                            : rom_path.size();
-    return std::string{"/foyer/saves/"} + rom_path.substr(start, end - start)
-         + ".srm";
+    return rom_path.substr(start, end - start);
+}
+
+std::string legacy_sram_path_for(const std::string& rom_path) {
+    return std::string{"/foyer/saves/"} + rom_stem_of(rom_path) + ".srm";
+}
+
+// /foyer/saves/<system>/<rom_basename>.srm when system_folder is known,
+// preventing cross-system collisions (e.g. gb/Tetris.gb vs nes/Tetris.nes).
+std::string sram_path_for(const std::string& rom_path,
+                          const std::string& system_folder) {
+    if (!system_folder.empty()) {
+        return std::string{"/foyer/saves/"} + system_folder + "/"
+             + rom_stem_of(rom_path) + ".srm";
+    }
+    return legacy_sram_path_for(rom_path);
 }
 
 } // namespace
@@ -408,13 +449,25 @@ void Frontend::load_sram_for(const std::string& rom_path) {
         return;
     }
 
-    const auto path = sram_path_for(rom_path);
-    foyer::log::write("[sram] reading from %s\n", path.c_str());
+    auto path = sram_path_for(rom_path, m_system_folder);
     std::ifstream in{path, std::ios::binary};
+    if (!in && !m_system_folder.empty()) {
+        // Seamless fallback for saves written before per-system namespacing.
+        const auto legacy = legacy_sram_path_for(rom_path);
+        in.open(legacy, std::ios::binary);
+        if (in) {
+            foyer::log::write("[sram] migrating legacy save %s -> %s\n",
+                legacy.c_str(), path.c_str());
+            path = legacy;
+        }
+    }
     if (!in) {
         foyer::log::write("[sram] no .srm yet (first launch / never saved)\n");
+        m_last_sram_hash = fnv1a_64(mem, sz);
+        m_has_sram_hash  = true;
         return;
     }
+    foyer::log::write("[sram] reading from %s\n", path.c_str());
     in.seekg(0, std::ios::end);
     const auto file_sz = (std::size_t)in.tellg();
     in.seekg(0, std::ios::beg);
@@ -425,17 +478,20 @@ void Frontend::load_sram_for(const std::string& rom_path) {
         return;
     }
     in.read(reinterpret_cast<char*>(mem), (std::streamsize)sz);
+    m_last_sram_hash = fnv1a_64(mem, sz);
+    m_has_sram_hash  = true;
     foyer::log::write("[sram] loaded %zu bytes from %s\n", sz, path.c_str());
 }
 
-void Frontend::save_sram_for(const std::string& rom_path) {
+void Frontend::save_sram_for(const std::string& rom_path, bool force) {
     void* mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
     const size_t sz = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
-    foyer::log::write(
-        "[sram] save_sram_for rom=%s mem=%p size=%zu\n",
-        rom_path.c_str(), mem, sz);
     if (!mem || sz == 0) {
-        foyer::log::write("[sram] core has no SAVE_RAM region — skip save\n");
+        return;
+    }
+
+    const std::uint64_t hash = fnv1a_64(mem, sz);
+    if (!force && m_has_sram_hash && hash == m_last_sram_hash) {
         return;
     }
 
@@ -447,23 +503,42 @@ void Frontend::save_sram_for(const std::string& rom_path) {
         foyer::log::write(
             "[sram] mkdir /foyer/saves failed errno=%d\n", errno);
     }
+    if (!m_system_folder.empty()) {
+        const std::string sys_dir = std::string{"/foyer/saves/"} + m_system_folder;
+        if (::mkdir(sys_dir.c_str(), 0755) != 0 && errno != EEXIST) {
+            foyer::log::write(
+                "[sram] mkdir %s failed errno=%d\n", sys_dir.c_str(), errno);
+        }
+    }
 
-    const auto path = sram_path_for(rom_path);
-    foyer::log::write("[sram] writing to %s\n", path.c_str());
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    const auto path = sram_path_for(rom_path, m_system_folder);
+    const auto tmp  = path + ".tmp";
+    std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
     if (!out) {
         foyer::log::write(
             "[sram] open(%s) for write failed errno=%d\n",
-            path.c_str(), errno);
+            tmp.c_str(), errno);
         return;
     }
     out.write(reinterpret_cast<const char*>(mem), (std::streamsize)sz);
+    out.flush();
     if (!out) {
         foyer::log::write(
-            "[sram] write to %s failed (errno=%d)\n", path.c_str(), errno);
+            "[sram] write to %s failed (errno=%d)\n", tmp.c_str(), errno);
+        out.close();
+        std::remove(tmp.c_str());
         return;
     }
-    out.flush();
+    out.close();
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        foyer::log::write(
+            "[sram] rename(%s -> %s) failed errno=%d\n",
+            tmp.c_str(), path.c_str(), errno);
+        std::remove(tmp.c_str());
+        return;
+    }
+    m_last_sram_hash = hash;
+    m_has_sram_hash  = true;
     foyer::log::write("[sram] saved %zu bytes to %s\n", sz, path.c_str());
 }
 
@@ -478,13 +553,12 @@ void Frontend::run_frame() {
         retro_run();
     }
 
-    // Periodic SRAM flush so a hard power-off or atmosphère crash
-    // doesn't lose progress. ~every 30s at 60fps; the 32k mod skews
-    // the timing slightly (32768 vs 30000) but matches a power-of-two
-    // counter cheaper than a divmod.
+    // Periodic SRAM flush (dirty-checked via hash) so a hard power-off or
+    // atmosphère crash doesn't lose progress without wearing the SD card
+    // when SRAM hasn't changed. ~every 30s at 60fps.
     if (++m_sram_flush_counter >= 1800 && !m_rom_path.empty()) {
         m_sram_flush_counter = 0;
-        save_sram_for(m_rom_path);
+        save_sram_for(m_rom_path, false);
     }
 }
 

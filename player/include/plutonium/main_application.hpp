@@ -31,7 +31,9 @@ public:
 
     void SetBootArgs(std::string rom_path,
                      std::string back_nro,
-                     std::string system_folder);
+                     std::string system_folder,
+                     int resume_slot = -1,
+                     std::string shader_override = {});
 
     void OnLoad() override;
 
@@ -48,6 +50,8 @@ private:
     std::string rom_path;
     std::string back_nro;
     std::string system_folder;
+    int         resume_slot = -1;
+    std::string shader_override;
 
     bool last_l3 = false;
     bool last_r3 = false;

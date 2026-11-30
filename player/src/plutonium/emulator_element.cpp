@@ -5,6 +5,7 @@
 #include "libretro/cheevos.hpp"
 #include "libretro/frontend.hpp"
 #include "libretro/input.hpp"
+#include "libretro/savestate.hpp"
 #include "libretro/shader.hpp"
 #include "libretro/video_sdl.hpp"
 #include "library/config.hpp"
@@ -44,14 +45,17 @@ EmulatorElement::~EmulatorElement() { Shutdown(); }
 
 bool EmulatorElement::BootGame(const std::string& rom_path,
                                const std::string& back_nro,
-                               const std::string& system_folder) {
+                               const std::string& system_folder,
+                               int resume_slot,
+                               const std::string& shader_override) {
     m_rom_path          = rom_path;
     m_original_rom_path = rom_path;
     m_back_nro          = back_nro;
     m_system_folder     = system_folder;
 
-    foyer::log::write("[player-plutonium] boot rom=%s back=%s sys=%s\n",
-        rom_path.c_str(), back_nro.c_str(), system_folder.c_str());
+    foyer::log::write("[player-plutonium] boot rom=%s back=%s sys=%s resume=%d shader=%s\n",
+        rom_path.c_str(), back_nro.c_str(), system_folder.c_str(),
+        resume_slot, shader_override.empty() ? "(auto)" : shader_override.c_str());
 
     SDL_Renderer* sdl_renderer = pu::ui::render::GetMainRenderer();
     if (!sdl_renderer) {
@@ -112,6 +116,16 @@ bool EmulatorElement::BootGame(const std::string& rom_path,
         }
     }
 
+    // Set system folder BEFORE load_game so SRAM loading resolves under
+    // /foyer/saves/<system>/<stem>.srm (with legacy flat fallback).
+    fe.set_system_folder(m_system_folder);
+    fe.set_av_info_sink([](const retro_system_av_info& av) {
+        if (av.timing.sample_rate > 0.0) {
+            foyer::libretro::AudioSinkSdl::instance().reconfigure(
+                (unsigned)av.timing.sample_rate);
+        }
+    });
+
     if (!fe.load_game(m_rom_path)) {
         foyer::log::write("[player-plutonium] load_game(%s) failed\n",
             m_rom_path.c_str());
@@ -119,6 +133,18 @@ bool EmulatorElement::BootGame(const std::string& rom_path,
     }
     m_game_ok = true;
     fe.set_sram_basis_path(m_original_rom_path);
+
+    if (resume_slot >= 0) {
+        const auto st_path = foyer::libretro::state_path_for(
+            m_original_rom_path, m_system_folder, resume_slot);
+        if (foyer::libretro::load_state(st_path)) {
+            foyer::log::write("[player-plutonium] resumed slot %d (%s)\n",
+                resume_slot, st_path.c_str());
+        } else {
+            foyer::log::write("[player-plutonium] resume slot %d failed (%s)\n",
+                resume_slot, st_path.c_str());
+        }
+    }
 
     std::string stem = m_original_rom_path;
     if (const auto sl = stem.find_last_of('/'); sl != std::string::npos)
@@ -149,11 +175,15 @@ bool EmulatorElement::BootGame(const std::string& rom_path,
     }
 
     // Resolve the shader preset to apply, in priority order:
+    //   0. explicit argv override (launch_game's "shader=<name>")
     //   1. per-game override (per_game_shader)
     //   2. per-system default (config().default_shader_for)
     //   3. general default (config().shader_name)
-    // Any empty/none falls through to the next layer.
-    std::string s = foyer::library::per_game_shader(m_original_rom_path);
+    // Any empty falls through to the next layer; explicit "none" disables.
+    std::string s = shader_override;
+    if (s.empty()) {
+        s = foyer::library::per_game_shader(m_original_rom_path);
+    }
     if (s.empty()) {
         if (const char* sys_default =
                 foyer::library::config().default_shader_for(m_system_folder);
@@ -200,12 +230,28 @@ bool EmulatorElement::BootGame(const std::string& rom_path,
 }
 
 void EmulatorElement::Shutdown() {
+    if (m_toast_state) {
+        std::scoped_lock lk{m_toast_state->mu};
+        m_toast_state->shutting_down = true;
+        for (auto& t : m_toast_state->toasts) {
+            if (t.badge) {
+                SDL_DestroyTexture(t.badge);
+                t.badge = nullptr;
+            }
+            if (t.pending_surface) {
+                SDL_FreeSurface(t.pending_surface);
+                t.pending_surface = nullptr;
+            }
+        }
+        m_toast_state->toasts.clear();
+    }
     if (!m_game_ok) return;
     foyer::libretro::Cheevos::instance().shutdown();
     foyer::libretro::AudioSinkSdl::instance().shutdown();
     foyer::libretro::bezel_sdl_shutdown();
     foyer::libretro::VideoSinkSdl::instance().shutdown();
     auto& fe = foyer::libretro::Frontend::instance();
+    fe.set_av_info_sink(nullptr);
     fe.unload_game();
     fe.shutdown();
     m_game_ok = false;
@@ -260,25 +306,44 @@ void EmulatorElement::OnRender(pu::ui::render::Renderer::Ref& drawer,
     constexpr pu::i32 kTextW = 480;
     constexpr pu::i32 kRowW  = kPad + kBadge + 16 + kTextW + kPad;
 
+    SDL_Renderer* sdl = pu::ui::render::GetMainRenderer();
     std::vector<Toast> snapshot;
     {
-        std::scoped_lock lk{m_toast_mu};
+        std::scoped_lock lk{m_toast_state->mu};
+        auto& toasts = m_toast_state->toasts;
         // Common case: no toasts pending — bail before the snapshot
         // copy so the steady-state frame loop does zero heap work.
-        if (m_toasts.empty()) return;
-        // Drop expired entries — and release any SDL_Textures we
-        // created for their badges.
+        if (toasts.empty()) return;
+        // Drop expired entries — and release any SDL_Textures/Surfaces we
+        // created for their badges on the main (GL) thread.
         const auto now = std::chrono::steady_clock::now();
-        while (!m_toasts.empty()) {
+        while (!toasts.empty()) {
             const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - m_toasts.front().ts).count();
+                now - toasts.front().ts).count();
             if (age <= kLifeMs) break;
-            if (m_toasts.front().badge) {
-                SDL_DestroyTexture(m_toasts.front().badge);
+            if (toasts.front().badge) {
+                SDL_DestroyTexture(toasts.front().badge);
             }
-            m_toasts.pop_front();
+            if (toasts.front().pending_surface) {
+                SDL_FreeSurface(toasts.front().pending_surface);
+            }
+            toasts.pop_front();
         }
-        snapshot.assign(m_toasts.begin(), m_toasts.end());
+        // Upload any CPU-decoded badge surfaces to SDL_Texture on the main
+        // thread (SDL_Renderer/GL is strictly single-threaded on Switch).
+        if (sdl) {
+            for (auto& it : toasts) {
+                if (it.pending_surface && !it.badge) {
+                    it.badge = SDL_CreateTextureFromSurface(sdl, it.pending_surface);
+                    if (it.badge) {
+                        SDL_SetTextureBlendMode(it.badge, SDL_BLENDMODE_BLEND);
+                    }
+                    SDL_FreeSurface(it.pending_surface);
+                    it.pending_surface = nullptr;
+                }
+            }
+        }
+        snapshot.assign(toasts.begin(), toasts.end());
     }
     if (snapshot.empty()) return;
 
@@ -287,7 +352,6 @@ void EmulatorElement::OnRender(pu::ui::render::Renderer::Ref& drawer,
     const std::string sub_font = pu::ui::MakeDefaultFontName(
         pu::ui::DefaultFontSizes[(int)pu::ui::DefaultFontSize::Small]);
 
-    SDL_Renderer* sdl = pu::ui::render::GetMainRenderer();
     const auto now = std::chrono::steady_clock::now();
     pu::i32 y_off = kTop;
     for (const auto& t : snapshot) {
@@ -351,15 +415,11 @@ void EmulatorElement::OnRender(pu::ui::render::Renderer::Ref& drawer,
 
 namespace {
 
-// Download the achievement badge PNG to memory, decode via SDL_image,
-// upload to an SDL_Texture under the main Plutonium renderer. Runs on
-// a detached worker so a slow CDN doesn't stall the libretro frame
-// loop. Returns nullptr on any failure; the toast keeps the
-// placeholder square in that case.
-SDL_Texture* download_and_decode_badge(const std::string& url) {
+// Download the achievement badge PNG to memory and decode to a CPU-only
+// SDL_Surface on the background worker (safe off the GL thread). OnRender()
+// uploads the surface to an SDL_Texture on the main thread.
+SDL_Surface* download_and_decode_badge_surface(const std::string& url) {
     if (url.empty()) return nullptr;
-    SDL_Renderer* sdl = pu::ui::render::GetMainRenderer();
-    if (!sdl) return nullptr;
     const auto resp = ::foyer::net::get(url);
     if (resp.code != 200 || resp.body.empty()) {
         foyer::log::write("[ra] badge fetch failed (code=%ld len=%zu) %s\n",
@@ -375,12 +435,7 @@ SDL_Texture* download_and_decode_badge(const std::string& url) {
         foyer::log::write("[ra] badge decode failed: %s\n", IMG_GetError());
         return nullptr;
     }
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(sdl, surf);
-    SDL_FreeSurface(surf);
-    if (tex) {
-        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    }
-    return tex;
+    return surf;
 }
 
 }  // namespace
@@ -399,36 +454,42 @@ void EmulatorElement::PushToast(const foyer::libretro::Cheevos::Unlock& ev) {
     t.badge_url = ev.badge_url;
     t.ts        = std::chrono::steady_clock::now();
     {
-        std::scoped_lock lk{m_toast_mu};
-        m_toasts.push_back(std::move(t));
+        std::scoped_lock lk{m_toast_state->mu};
+        auto& toasts = m_toast_state->toasts;
+        toasts.push_back(std::move(t));
         // Cap the queue — runaway unlock storm shouldn't keep growing.
-        while (m_toasts.size() > 6) {
-            if (m_toasts.front().badge) {
-                SDL_DestroyTexture(m_toasts.front().badge);
+        while (toasts.size() > 6) {
+            if (toasts.front().badge) {
+                SDL_DestroyTexture(toasts.front().badge);
             }
-            m_toasts.pop_front();
+            if (toasts.front().pending_surface) {
+                SDL_FreeSurface(toasts.front().pending_surface);
+            }
+            toasts.pop_front();
         }
     }
-    // Kick a detached worker to grab the badge. By the time it
-    // finishes the toast is probably still on screen; if not, the
-    // texture lookup below quietly drops the result.
+    // Kick a detached worker holding a shared_ptr to ToastState (never raw
+    // `this`) to fetch + CPU-decode the PNG. Main thread uploads to texture.
     if (!ev.badge_url.empty()) {
         const std::string url = ev.badge_url;
         const std::string key = ev.title;
-        std::thread([this, url, key]() {
-            SDL_Texture* tex = download_and_decode_badge(url);
-            if (!tex) return;
-            std::scoped_lock lk{m_toast_mu};
+        auto state = m_toast_state;
+        std::thread([state, url, key]() {
+            SDL_Surface* surf = download_and_decode_badge_surface(url);
+            if (!surf) return;
+            std::scoped_lock lk{state->mu};
             bool placed = false;
-            for (auto& it : m_toasts) {
-                if (it.title == key && !it.badge) {
-                    it.badge   = tex;
-                    it.fetched = true;
-                    placed = true;
-                    break;
+            if (!state->shutting_down) {
+                for (auto& it : state->toasts) {
+                    if (it.title == key && !it.badge && !it.pending_surface) {
+                        it.pending_surface = surf;
+                        it.fetched = true;
+                        placed = true;
+                        break;
+                    }
                 }
             }
-            if (!placed) SDL_DestroyTexture(tex);
+            if (!placed) SDL_FreeSurface(surf);
         }).detach();
     }
 }

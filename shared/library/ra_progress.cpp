@@ -75,17 +75,6 @@ uint32_t rc_console_for_folder(std::string_view folder) {
     return RC_CONSOLE_UNKNOWN;
 }
 
-bool slurp_rom(std::string_view path, std::vector<uint8_t>& out) {
-    std::ifstream in{std::string{path}, std::ios::binary};
-    if (!in) return false;
-    in.seekg(0, std::ios::end);
-    const auto sz = (std::size_t)in.tellg();
-    in.seekg(0, std::ios::beg);
-    out.resize(sz);
-    return (bool)in.read(reinterpret_cast<char*>(out.data()),
-                         (std::streamsize)sz);
-}
-
 // Resolve a 32-char rcheevos hash to a numeric RA game id. Uses the
 // classic dorequest.php endpoint (no auth needed for the gameid
 // lookup). Returns 0 on failure (network error, RA unknown hash).
@@ -164,16 +153,11 @@ bool fetch_progress(std::string_view system_folder,
         return false;
     }
 
-    std::vector<uint8_t> rom;
-    if (!slurp_rom(rom_path, rom) || rom.empty()) {
-        foyer::log::write(
-            "[ra_progress] could not read rom %.*s\n",
-            (int)rom_path.size(), rom_path.data());
-        return false;
-    }
-
+    // Stream-hash directly from disk rather than slurping the entire ROM
+    // into RAM (disc images for PSX/PSP/Dreamcast/Saturn can exceed 1 GB).
+    const std::string path_str{rom_path};
     char hash[33] = {0};
-    if (!rc_hash_generate_from_buffer(hash, console_id, rom.data(), rom.size())) {
+    if (!rc_hash_generate_from_file(hash, console_id, path_str.c_str())) {
         foyer::log::write(
             "[ra_progress] hash failed for %.*s\n",
             (int)rom_stem.size(), rom_stem.data());

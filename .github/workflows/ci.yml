@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout foyer
+        uses: actions/checkout@v5
+
+      - name: Run player session tracker host tests
+        run: bash player/tests/run_session_tracker_tests.sh
+
+      - name: Run browser bezel/shader retry host tests
+        run: bash browser/tests/run_bezel_shader_retry_tests.sh
+
+      - name: Run shared bezel/shader install host tests
+        run: bash shared/tests/run_bezel_shader_install_tests.sh

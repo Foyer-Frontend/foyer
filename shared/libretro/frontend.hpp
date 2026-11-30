@@ -104,6 +104,11 @@ struct Frontend {
     using AudioSink = void(*)(const AudioFrame&);
     void set_audio_sink(AudioSink sink) { m_audio_sink = sink; }
 
+    // Fired when a core invokes RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO or
+    // RETRO_ENVIRONMENT_SET_GEOMETRY mid-run so audio/video sinks can adapt.
+    using AvInfoSink = void(*)(const retro_system_av_info&);
+    void set_av_info_sink(AvInfoSink sink) { m_av_info_sink = sink; }
+
     // Optional logging passthrough. Defaults to stderr/stdout.
     using LogSink = void(*)(retro_log_level, const char*);
     void set_log_sink(LogSink sink) { m_log_sink = sink; }
@@ -139,6 +144,13 @@ struct Frontend {
         m_rom_path = std::move(path);
     }
 
+    // System folder name (e.g. "nes", "snes") used to namespace SRAM files
+    // under /foyer/saves/<system>/<stem>.srm so same-named ROMs across
+    // systems never overwrite each other.
+    void set_system_folder(std::string folder) {
+        m_system_folder = std::move(folder);
+    }
+
 private:
     Frontend() = default;
     Frontend(const Frontend&) = delete;
@@ -151,21 +163,24 @@ private:
     retro_pixel_format           m_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
     std::vector<std::uint8_t>    m_rom_buffer;     // when need_fullpath==false
     std::string                  m_rom_path;       // remembered for SRAM .srm naming
+    std::string                  m_system_folder;  // e.g. "snes" for /foyer/saves/<sys>/
     unsigned                     m_sram_flush_counter = 0;
+    std::uint64_t                m_last_sram_hash     = 0;
+    bool                         m_has_sram_hash      = false;
     InputState                   m_input{};
     std::string                  m_system_dir   = "/foyer/system";
 
     // Battery-backed memory persistence. retro_get_memory_data(SAVE_RAM)
     // hands us a pointer the core writes in-place; we mirror it to
-    // /foyer/saves/<rom_basename>.srm on unload, restore on load. No
-    // .srm file => fresh game (the SAVE_RAM region keeps the core's
-    // own initial values).
+    // /foyer/saves/<system>/<rom_basename>.srm on unload, restore on load
+    // (with legacy fallback from flat /foyer/saves/<rom_basename>.srm).
     void load_sram_for(const std::string& rom_path);
-    void save_sram_for(const std::string& rom_path);
+    void save_sram_for(const std::string& rom_path, bool force = false);
 
-    VideoSink                    m_video_sink = nullptr;
-    AudioSink                    m_audio_sink = nullptr;
-    LogSink                      m_log_sink   = nullptr;
+    VideoSink                    m_video_sink   = nullptr;
+    AudioSink                    m_audio_sink   = nullptr;
+    AvInfoSink                   m_av_info_sink = nullptr;
+    LogSink                      m_log_sink     = nullptr;
 
     // Static C callbacks the core invokes — declared here so they can touch
     // private state through instance().

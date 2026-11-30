@@ -84,7 +84,22 @@ int main(int argc, char** argv) {
         const std::string rom = normalise_argv_path(argv[1]);
         const std::string back = (argc >= 3)
             ? normalise_argv_path(argv[2]) : std::string{};
-        main_app->SetBootArgs(rom, back, derive_system_folder(rom));
+        int resume_slot = -1;
+        std::string shader_override;
+        for (int i = 3; i < argc; ++i) {
+            std::string tok = normalise_argv_path(argv[i]);
+            if (tok.starts_with("resume=")) {
+                char* end = nullptr;
+                long v = std::strtol(tok.c_str() + 7, &end, 10);
+                if (end && *end == '\0' && v >= 0 && v < 10) {
+                    resume_slot = (int)v;
+                }
+            } else if (tok.starts_with("shader=")) {
+                shader_override = tok.substr(7);
+            }
+        }
+        main_app->SetBootArgs(rom, back, derive_system_folder(rom),
+                              resume_slot, std::move(shader_override));
     } else {
         // Emulator-test autoboot: hbloader passes argv on hardware,
         // but PC Switch emulators can't hand args to an NRO. When

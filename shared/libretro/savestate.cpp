@@ -92,14 +92,24 @@ bool save_state(const std::string& path) {
         return false;
     }
 
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    const std::string tmp = path + ".tmp";
+    std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
     if (!out) {
-        foyer::log::write("[state] open(%s) for write failed\n", path.c_str());
+        foyer::log::write("[state] open(%s) for write failed\n", tmp.c_str());
         return false;
     }
     out.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)buf.size());
+    out.flush();
     if (!out) {
-        foyer::log::write("[state] write to %s failed\n", path.c_str());
+        foyer::log::write("[state] write to %s failed\n", tmp.c_str());
+        out.close();
+        std::remove(tmp.c_str());
+        return false;
+    }
+    out.close();
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        foyer::log::write("[state] rename(%s -> %s) failed\n", tmp.c_str(), path.c_str());
+        std::remove(tmp.c_str());
         return false;
     }
     foyer::log::write("[state] saved %zu bytes to %s\n", buf.size(), path.c_str());
