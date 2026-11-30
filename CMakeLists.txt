@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(foyer
-    VERSION 0.7.32
+    VERSION 0.7.33
     LANGUAGES C CXX
 )
 
