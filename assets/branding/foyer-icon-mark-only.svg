@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="62%">
+      <stop offset="0%" stop-color="#17233B"/>
+      <stop offset="52%" stop-color="#0F1525"/>
+      <stop offset="100%" stop-color="#090C16"/>
+    </radialGradient>
+    <linearGradient id="archGrad" x1="12%" y1="4%" x2="92%" y2="96%">
+      <stop offset="0%" stop-color="#00EEFF"/>
+      <stop offset="42%" stop-color="#0AA8FF"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="portalGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F2FAFF"/>
+      <stop offset="100%" stop-color="#CFEAFF"/>
+    </linearGradient>
+    <radialGradient id="portalAura" cx="50%" cy="48%" r="40%">
+      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#00D4FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bgGlow)"/>
+  <circle cx="512" cy="512" r="390" fill="url(#portalAura)"/>
+
+  <g transform="translate(272.00, 206.00) scale(1.500000)">
+    <path d="M 96 208 L 96 160 A 64 64 0 0 1 224 160 L 224 408 L 96 408 L 96 296 L 190 296 L 190 208 Z" fill="url(#portalGrad)"/>
+    <path d="M 0 408 L 0 160 A 160 160 0 0 1 320 160 L 320 408 L 266 408 L 266 160 A 106 106 0 0 0 54 160 L 54 208 L 190 208 L 190 258 L 54 258 L 54 408 Z" fill="url(#archGrad)"/>
+  </g>
+</svg>

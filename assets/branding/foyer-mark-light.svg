@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="archGradLight" x1="12%" y1="4%" x2="92%" y2="96%">
+      <stop offset="0%" stop-color="#00C4F0"/>
+      <stop offset="45%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="portalGradLight" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(92.86, 48.00) scale(1.019608)">
+    <path d="M 96 208 L 96 160 A 64 64 0 0 1 224 160 L 224 408 L 96 408 L 96 296 L 190 296 L 190 208 Z" fill="url(#portalGradLight)"/>
+    <path d="M 0 408 L 0 160 A 160 160 0 0 1 320 160 L 320 408 L 266 408 L 266 160 A 106 106 0 0 0 54 160 L 54 208 L 190 208 L 190 258 L 54 258 L 54 408 Z" fill="url(#archGradLight)"/>
+  </g>
+</svg>

@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/foyer-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/foyer-logo-light.svg">
+    <img alt="foyer" src="assets/branding/foyer-logo-dark.svg" height="84">
+  </picture>
+</p>
+
 # foyer
 
 Native libretro frontend for Nintendo Switch (CFW only). Browser NRO
